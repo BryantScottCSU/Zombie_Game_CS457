@@ -5,26 +5,35 @@ A background thread reads newline-delimited JSON frames from the server and
 queues them; the main thread draws the board and reads commands when it is
 this player's turn.
 
+Reconnection (see reconnection_design.md): the server gives each player a
+session token. It is saved in ~/.zombie_house_sessions/ under the server
+address and player name, so if this client crashes or loses its connection,
+re-running it and typing the same name rejoins the match in progress.
+
 Usage:
-    python3 client.py -i server.scott.edu -p 8080
+    python3 client.py -i server.scott.edu -p 8080 [--resume TOKEN]
 """
 
 import argparse
+import json
 import os
 import queue
 import socket
 import sys
 import threading
+import time
 
 from protocol import (
     ACT, CONNECT, DISCONNECT, ERROR, GAME_OVER, GAME_START, LOBBY_WAIT,
-    STATE_UPDATE, LineReader, ProtocolError, decode_message, encode_message,
+    PLAYER_STATUS, STATE_RESUME, STATE_UPDATE, TEMPORARILY_DISCONNECTED,
+    LineReader, ProtocolError, decode_message, encode_message,
 )
 
 ZOMBIE = "zombie"
 SURVIVOR = "survivor"
 CONNECT_TIMEOUT = 10  # seconds
 CELL_WIDTH = 7
+SESSION_DIR = os.path.join(os.path.expanduser("~"), ".zombie_house_sessions")
 
 ZOMBIE_HELP = """\
 Zombie commands (each costs 1 move):
@@ -32,7 +41,7 @@ Zombie commands (each costs 1 move):
   special <lane>    Spend 4 cash to spawn a special zombie (5 HP)
   cash              Bank this move toward a special zombie
   end               End your turn early (remaining moves are lost)
-Other: help, board, quit"""
+Other: help, board, quit (forfeit)"""
 
 SURVIVOR_HELP = """\
 Survivor commands (each costs 1 move):
@@ -40,7 +49,7 @@ Survivor commands (each costs 1 move):
   shoot <survivor>         Shoot the nearest zombie in that survivor's lane
   repair <survivor>        Repair +1 the window in that survivor's lane
   end                      End your turn early (remaining moves are lost)
-Other: help, board, quit"""
+Other: help, board, quit (forfeit)"""
 
 
 # ---------------------------------------------------------------------- #
@@ -66,7 +75,54 @@ def parse_args(argv=None):
                         help="server DNS hostname (e.g. server.scott.edu)")
     parser.add_argument("-p", "--port", type=port_number, required=True,
                         help="server TCP port")
+    parser.add_argument("-r", "--resume", metavar="TOKEN",
+                        help="session token to rejoin a match (normally not needed: the "
+                             "token is saved automatically and reused when you enter the same name)")
     return parser.parse_args(argv)
+
+
+# ---------------------------------------------------------------------- #
+# Saved sessions (for reconnecting after a crash or network drop)
+# ---------------------------------------------------------------------- #
+def session_key(hostname, port, name):
+    return f"{hostname.lower()}:{port}:{name.strip().lower()}"
+
+
+def session_path(key):
+    # One file per session, so two clients on the same machine never overwrite
+    # each other's saved token. The key is hex-encoded to make a safe filename.
+    return os.path.join(SESSION_DIR, key.encode("utf-8").hex() + ".json")
+
+
+def load_session(key):
+    try:
+        with open(session_path(key), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_session(key, token, player_id, role):
+    entry = {"server_and_name": key, "token": token, "player_id": player_id, "role": role}
+    if load_session(key) == entry:
+        return
+    path = session_path(key)
+    try:
+        os.makedirs(SESSION_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entry, f, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass  # reconnecting by saved token just won't be available
+
+
+def forget_session(key):
+    try:
+        os.remove(session_path(key))
+    except OSError:
+        pass
 
 
 def resolve_hostname(hostname):
@@ -140,7 +196,7 @@ def window_text(window):
     return f"[{filled}] {window['health']}/{window['max_health']}"
 
 
-def render_board(state, my_role, player_id, opponent_name):
+def render_board(state, my_role, player_id, opponent_name, opponent_away_seconds=None):
     depth = state["yard_depth"]
     lines = []
     bar = "=" * 78
@@ -184,6 +240,9 @@ def render_board(state, my_role, player_id, opponent_name):
 
     if state["phase"] != "GAME_OVER":
         active = state["active_role"]
+        if opponent_away_seconds is not None:
+            lines.append(f" !!! {opponent_name} is DISCONNECTED. They have about "
+                         f"{opponent_away_seconds}s to reconnect or they forfeit.")
         if active == my_role:
             lines.append(f" >>> YOUR TURN ({role_title(my_role)}) - {state['moves_left']} move(s) left. "
                          "Type 'help' for commands.")
@@ -199,6 +258,10 @@ def render_board(state, my_role, player_id, opponent_name):
 # ---------------------------------------------------------------------- #
 class CommandError(Exception):
     pass
+
+
+class QuitGame(Exception):
+    """The player typed 'quit': leave on purpose and forfeit."""
 
 
 def parse_number(token, name, low, high):
@@ -248,17 +311,20 @@ def parse_command(text, role, rules):
 # Client
 # ---------------------------------------------------------------------- #
 class GameClient:
-    def __init__(self, sock, hostname):
+    def __init__(self, sock, hostname, session_key):
         self.sock = sock
         self.hostname = hostname
+        self.session_key = session_key
         self.reader = LineReader(sock)
         self.inbox = queue.Queue()
         self.player_id = None
         self.role = None
         self.opponent_name = "opponent"
+        self.opponent_deadline = None   # time.monotonic() when a dropped opponent forfeits
         self.rules = None
         self.state = None
         self.awaiting_input = False
+        self.pending_act = False        # an ACT was sent and its reply has not arrived yet
         self.print_lock = threading.Lock()
 
     def send(self, msg_type, payload=None):
@@ -279,11 +345,25 @@ class GameClient:
                     message = decode_message(line)
                 except ProtocolError:
                     continue  # ignore a garbled frame rather than crash
-                if self.awaiting_input and message["msg_type"] == GAME_OVER:
-                    # The user is sitting at a prompt; announce the result now.
-                    self.show_game_over(message["payload"])
-                    self.sock.close()
-                    os._exit(0)
+                if self.awaiting_input:
+                    # The user is sitting at a prompt; handle notices here.
+                    msg_type, payload = message["msg_type"], message["payload"]
+                    if msg_type == GAME_OVER:
+                        self.show_game_over(payload)
+                        self.sock.close()
+                        os._exit(0)
+                    if msg_type == PLAYER_STATUS:
+                        self.note_player_status(payload)
+                        with self.print_lock:
+                            print(f"\n  [!] {self.status_line()}", flush=True)
+                        continue
+                    if msg_type == STATE_RESUME:
+                        # It is our turn, so nothing changed except the opponent is back.
+                        self.load_resume(payload)
+                        with self.print_lock:
+                            print(f"\n  [!] {self.opponent_name} reconnected. Continue your turn.",
+                                  flush=True)
+                        continue
                 self.inbox.put(message)
         except (OSError, ProtocolError):
             pass
@@ -300,10 +380,14 @@ class GameClient:
             except queue.Empty:
                 continue
 
-    def run(self, player_name, preferred_role):
+    def run(self, player_name, preferred_role, resume_token=None):
         threading.Thread(target=self.reader_loop, daemon=True).start()
-        self.send(CONNECT, {"player_name": player_name, "preferred_role": preferred_role})
-        print(f"Connected to {self.hostname}. Joining game...", flush=True)
+        payload = {"player_name": player_name, "preferred_role": preferred_role}
+        if resume_token:
+            payload["resume_token"] = resume_token
+        self.send(CONNECT, payload)
+        print(f"Connected to {self.hostname}. "
+              f"{'Rejoining' if resume_token else 'Joining'} game...", flush=True)
 
         while True:
             message = self.next_message()
@@ -315,24 +399,47 @@ class GameClient:
             if msg_type == LOBBY_WAIT:
                 self.player_id = payload.get("player_id")
                 self.role = payload.get("role")
+                self.remember_session(payload)
                 print(f"You are {self.player_id}, playing the {role_title(self.role)}.")
-                print("Waiting for Player 2...", flush=True)
+                print(payload.get("message", "Waiting for Player 2..."), flush=True)
 
             elif msg_type == GAME_START:
                 self.player_id = payload["player_id"]
                 self.role = payload["role"]
                 self.rules = payload["rules"]
                 self.opponent_name = payload.get("opponent_name", "opponent")
+                self.remember_session(payload)
                 print(f"Game starting! You are the {role_title(self.role)}.", flush=True)
 
             elif msg_type == STATE_UPDATE:
+                self.pending_act = False
                 self.state = payload
                 self.show_board()
                 if self.is_my_turn():
                     self.take_turn()
 
+            elif msg_type == STATE_RESUME:
+                self.load_resume(payload)
+                self.show_board()
+                if payload.get("resumed_player_id") == self.player_id:
+                    print(" Reconnected! The match continues where it left off.", flush=True)
+                else:
+                    print(f" {self.opponent_name} reconnected. The match continues.", flush=True)
+                if self.is_my_turn() and not self.pending_act:
+                    self.take_turn()
+
+            elif msg_type == PLAYER_STATUS:
+                self.note_player_status(payload)
+                if self.state is not None:
+                    self.show_board()
+                else:
+                    print(self.status_line(), flush=True)
+
             elif msg_type == ERROR:
+                self.pending_act = False
                 print(f"[SERVER] {payload.get('message', 'Unknown error')}", flush=True)
+                if payload.get("session_expired"):
+                    forget_session(self.session_key)
                 if payload.get("fatal"):
                     return 1
                 if self.is_my_turn():
@@ -342,15 +449,55 @@ class GameClient:
                 self.show_game_over(payload)
                 return 0
 
+    # Reconnection helpers --------------------------------------------- #
+    def remember_session(self, payload):
+        token = payload.get("session_token")
+        if token:
+            save_session(self.session_key, token, self.player_id, self.role)
+
+    def load_resume(self, payload):
+        """Adopt identity and full state from a STATE_RESUME message."""
+        self.player_id = payload["player_id"]
+        self.role = payload["role"]
+        self.rules = payload["rules"]
+        self.opponent_name = payload.get("opponent_name") or "opponent"
+        self.state = payload["state"]
+        status = payload.get("opponent_status") or {}
+        self.note_player_status(status)
+        self.remember_session(payload)
+
+    def note_player_status(self, status):
+        if status.get("player_id") in (None, self.player_id):
+            return
+        if status.get("status") == TEMPORARILY_DISCONNECTED:
+            seconds = status.get("grace_seconds_left", 0)
+            self.opponent_deadline = time.monotonic() + seconds
+        else:
+            self.opponent_deadline = None
+
+    def opponent_away_seconds(self):
+        if self.opponent_deadline is None:
+            return None
+        return max(0, round(self.opponent_deadline - time.monotonic()))
+
+    def status_line(self):
+        away = self.opponent_away_seconds()
+        if away is None:
+            return f"{self.opponent_name} is connected."
+        return (f"{self.opponent_name} lost connection. Holding the match for up to {away}s "
+                "while they reconnect.")
+
     def is_my_turn(self):
         return (self.state is not None and self.state["phase"] != "GAME_OVER"
                 and self.state["active_role"] == self.role)
 
     def show_board(self):
         with self.print_lock:
-            render_board(self.state, self.role, self.player_id, self.opponent_name)
+            render_board(self.state, self.role, self.player_id, self.opponent_name,
+                         self.opponent_away_seconds())
 
     def show_game_over(self, payload):
+        forget_session(self.session_key)  # the match is finished; nothing to resume
         with self.print_lock:
             final = payload.get("final_state")
             if final:
@@ -381,27 +528,39 @@ class GameClient:
             elif command == "board":
                 self.show_board()
             elif command == "quit":
-                raise KeyboardInterrupt
+                raise QuitGame
             else:
+                self.pending_act = True
                 self.send(ACT, command)
                 return
 
     def disconnect(self):
+        """Intentional quit: tell the server (opponent wins) and drop the saved session."""
         self.send(DISCONNECT, {"reason": "player quit"})
+        forget_session(self.session_key)
         try:
             self.sock.close()
         except OSError:
             pass
 
 
-def prompt_setup():
+def prompt_setup(hostname, port, resume_token=None):
+    """Return (name, preferred_role, resume_token_or_None)."""
     name = ask("Your name: ").strip() or "Player"
+    saved = load_session(session_key(hostname, port, name))
+    if resume_token:
+        role = saved.get("role") if saved else None
+        return name, role, resume_token
+    if saved and saved.get("token"):
+        print(f"Found a saved session for '{name}' ({saved.get('player_id')}, "
+              f"{role_title(saved.get('role'))}). Trying to rejoin it...")
+        return name, saved.get("role"), saved["token"]
     while True:
         choice = ask("If you are the first to join, play as [z]ombies or [s]urvivors? ").strip().lower()
         if choice in ("z", "zombie", "zombies"):
-            return name, ZOMBIE
+            return name, ZOMBIE, None
         if choice in ("s", "survivor", "survivors"):
-            return name, SURVIVOR
+            return name, SURVIVOR, None
         print("  Please type z or s.")
 
 
@@ -411,13 +570,22 @@ def main(argv=None):
     print(f"Resolved {args.hostname} -> {server_ip}")
     sock = connect_to_server(server_ip, args.port, args.hostname)
 
-    client = GameClient(sock, args.hostname)
+    client = None
     try:
-        name, role = prompt_setup()
-        status = client.run(name, role)
-    except KeyboardInterrupt:
+        name, role, token = prompt_setup(args.hostname, args.port, args.resume)
+        client = GameClient(sock, args.hostname, session_key(args.hostname, args.port, name))
+        status = client.run(name, role, token)
+    except QuitGame:
         print("\nLeaving the game. Your opponent wins by forfeit.")
         client.disconnect()
+        status = 0
+    except KeyboardInterrupt:
+        # Not a forfeit: just drop the connection so the match can be resumed.
+        if client is not None and client.rules is not None:
+            print("\nDisconnected. Run client.py again and enter the same name within "
+                  "the grace period to rejoin this match. (Type 'quit' in game to forfeit.)")
+        else:
+            print("\nDisconnected.")
         status = 0
     try:
         sock.close()
